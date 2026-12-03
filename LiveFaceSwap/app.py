@@ -1,4 +1,6 @@
+import hashlib
 import ssl
+import tempfile
 import sys
 
 if sys.version_info < (3, 11):
@@ -9,6 +11,7 @@ import time
 import urllib.request
 from pathlib import Path
 from tkinter import filedialog, messagebox
+from urllib.parse import urlsplit
 
 import customtkinter as ctk
 import cv2
@@ -25,13 +28,53 @@ MODELS_DIR = APP_DIR / "models"
 ASSETS_DIR = APP_DIR / "assets"
 SOURCE_PLACEHOLDER = ASSETS_DIR / "source_placeholder.png"
 DEFAULT_CAMERA_INDEX = 0
-MODEL_FILES = {
-    "inswapper_128.onnx": [
-        "https://raw.githubusercontent.com/sumdeusvitae/FaceSwap_v01/main/inswapper_128.onnx",
-        "https://github.com/omarsar/inswapper/raw/main/inswapper_128.onnx",
-        "https://huggingface.co/cloneofsimo/inswapper_v3/resolve/main/inswapper_128.onnx"
-    ]
-}
+MODEL_NAME = "inswapper_128.onnx"
+MODEL_URL = (
+    "https://huggingface.co/hacksider/deep-live-cam/resolve/"
+    "dc8ff91eab5afa996c5ce15212ba62ed33b2067a/inswapper_128.onnx"
+)
+# Matches the SHA-256 recorded by the repository's Git LFS pointer.
+MODEL_SHA256 = "e4a3f08c753cb72d04e10aa0f7dbe3deebbf39567d4ead6dce08e98aa49e16af"
+MODEL_SIZE = 554253681
+
+
+def ensure_model_file(path: Path) -> None:
+    if path.exists():
+        with path.open("rb") as model:
+            if path.stat().st_size == MODEL_SIZE and hashlib.file_digest(model, "sha256").hexdigest() == MODEL_SHA256:
+                return
+            # A source checkout without Git LFS may contain the text pointer.
+            pointer = (
+                "version https://git-lfs.github.com/spec/v1\n"
+                f"oid sha256:{MODEL_SHA256}\n"
+                f"size {MODEL_SIZE}\n"
+            ).encode()
+            model.seek(0)
+            if model.read(len(pointer) + 1) != pointer:
+                raise ValueError(f"{path.name} does not match the verified model.")
+
+    temporary_path = None
+    try:
+        with urllib.request.urlopen(MODEL_URL, context=ssl.create_default_context(), timeout=60) as response:
+            if urlsplit(response.geturl()).scheme != "https":
+                raise ValueError("The model source must use HTTPS.")
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+                temporary_path = Path(temporary.name)
+                digest = hashlib.sha256()
+                size = 0
+                while chunk := response.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > MODEL_SIZE:
+                        raise ValueError("The model download exceeds its verified size.")
+                    temporary.write(chunk)
+                    digest.update(chunk)
+        if size != MODEL_SIZE or digest.hexdigest() != MODEL_SHA256:
+            raise ValueError("The model download failed SHA-256 verification.")
+        temporary_path.replace(path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
 
 ctk.set_appearance_mode("System")
 ctk.set_default_color_theme("blue")
@@ -88,42 +131,21 @@ class FaceSwapApp(ctk.CTk):
         self.model_download_thread.start()
 
     def ensure_models(self):
-        MODELS_DIR.mkdir(parents=True, exist_ok=True)
-        for filename, urls in MODEL_FILES.items():
-            path = MODELS_DIR / filename
-            if path.exists():
-                continue
-            self.download_model(filename, urls)
+        try:
+            MODELS_DIR.mkdir(parents=True, exist_ok=True)
+            self.after(0, self.update_status, f"Checking {MODEL_NAME}...")
+            ensure_model_file(MODELS_DIR / MODEL_NAME)
+        except (OSError, ValueError) as error:
+            self.after(0, messagebox.showwarning, "Model Unavailable", str(error))
+            return
         self.ort_session = self.create_onnx_session()
-
-    def download_model(self, filename: str, urls):
-        for url in urls:
-            try:
-                self.update_status(f"Downloading {filename}...")
-                self.fetch_url_to_file(url, MODELS_DIR / filename)
-                self.update_status(f"Downloaded {filename}")
-                return
-            except Exception:
-                continue
-        self.after(0, lambda: messagebox.showwarning(
-            "Model Download Failed",
-            f"Could not download {filename}. Place it in {MODELS_DIR} manually."
-        ))
-
-    def fetch_url_to_file(self, url: str, dest_path: Path):
-        context = ssl.create_default_context()
-        with urllib.request.urlopen(url, context=context, timeout=60) as response:
-            if response.status != 200:
-                raise RuntimeError(f"Failed to download {url}: {response.status}")
-            data = response.read()
-        dest_path.write_bytes(data)
 
     def update_status(self, text: str):
         if hasattr(self, 'status_label'):
             self.status_label.configure(text=text)
 
     def create_onnx_session(self):
-        model_path = MODELS_DIR / "inswapper_128.onnx"
+        model_path = MODELS_DIR / MODEL_NAME
         if not model_path.exists():
             return None
 
